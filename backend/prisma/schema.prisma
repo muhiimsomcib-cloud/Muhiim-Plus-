@@ -1,0 +1,522 @@
+// Muhiim Plus — Prisma Schema
+// Covers two domains:
+//   1. Betting Cash Agent  — deposits (5% commission) / withdrawals (2%)
+//   2. Construction Mgmt  — projects, milestones, materials, expenses, invoices, workers
+//
+// Commission rates are stored per-transaction so historical records stay
+// correct if defaults change.  Soft-delete via deletedAt everywhere.
+// Full audit trail in AuditLog.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// ENUMS
+// ─────────────────────────────────────────────────────────────
+
+enum Role {
+  SUPER_ADMIN
+  ADMIN
+  AGENT
+  VIEWER
+}
+
+enum TxStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum PayMethod {
+  CASH
+  EVC_PLUS
+  EDAHAB
+  ZAAD
+  SAHAL
+  BANK
+  CHEQUE
+}
+
+enum NotificationType {
+  LARGE_DEPOSIT
+  LARGE_WITHDRAWAL
+  PENDING_TX
+  LOW_FLOAT
+  SECURITY
+  PROJECT_MILESTONE
+  INVOICE_DUE
+  GENERAL
+}
+
+enum ProjectStatus {
+  PLANNING
+  IN_PROGRESS
+  ON_HOLD
+  COMPLETED
+  CANCELLED
+}
+
+enum MilestoneStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  SKIPPED
+}
+
+enum MaterialOrderStatus {
+  ORDERED
+  PARTIAL_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+enum ExpenseCategory {
+  LABOR
+  MATERIAL
+  EQUIPMENT
+  TRANSPORT
+  UTILITIES
+  ADMIN
+  OTHER
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+  CANCELLED
+}
+
+enum WorkerTrade {
+  MASON
+  CARPENTER
+  ELECTRICIAN
+  PLUMBER
+  PAINTER
+  LABORER
+  ENGINEER
+  SUPERVISOR
+  OTHER
+}
+
+// ─────────────────────────────────────────────────────────────
+// AUTH & USERS
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id          String    @id @default(cuid())
+  email       String    @unique
+  passwordHash String
+  name        String
+  phone       String?
+  role        Role      @default(AGENT)
+  isActive    Boolean   @default(true)
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Auth
+  refreshTokens RefreshToken[]
+
+  // Agent
+  deposits    Deposit[]    @relation("ProcessedDeposits")
+  withdrawals Withdrawal[] @relation("ProcessedWithdrawals")
+
+  // Construction
+  projectsCreated  ConstructionProject[] @relation("ProjectCreatedBy")
+  projectsManaged  ConstructionProject[] @relation("ProjectManagedBy")
+  expensesRecorded ProjectExpense[]
+  materialOrders   MaterialOrder[]
+  invoicesCreated  ProjectInvoice[]
+
+  // System
+  auditLogs       AuditLog[]
+  notifications   Notification[]
+  settingsUpdated SystemSetting[]
+  commissionsSset CommissionSetting[]
+}
+
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  token     String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+}
+
+// ─────────────────────────────────────────────────────────────
+// BETTING CASH AGENT
+// ─────────────────────────────────────────────────────────────
+
+model Customer {
+  id        String    @id @default(cuid())
+  name      String
+  phone     String    @unique
+  note      String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  accounts    CustomerPlatformAccount[]
+  deposits    Deposit[]
+  withdrawals Withdrawal[]
+
+  @@index([phone])
+  @@index([deletedAt])
+}
+
+// Betting platform the agent services (e.g. Qasaaye, Hormuud Online, etc.)
+model Platform {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  agentId   String?
+  isActive  Boolean   @default(true)
+  note      String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  accounts    CustomerPlatformAccount[]
+  deposits    Deposit[]
+  withdrawals Withdrawal[]
+}
+
+// Customer's registered account on a specific platform
+model CustomerPlatformAccount {
+  id         String   @id @default(cuid())
+  customerId String
+  platformId String
+  accountRef String
+  createdAt  DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id])
+  platform Platform @relation(fields: [platformId], references: [id])
+
+  @@unique([platformId, accountRef])
+  @@index([customerId])
+}
+
+// Customer hands cash to agent → agent credits platform account.
+// totalCharged = amount + commissionAmount (customer pays the fee).
+model Deposit {
+  id               String    @id @default(cuid())
+  amount           Decimal   @db.Decimal(12, 2)
+  commissionRate   Decimal   @db.Decimal(5, 4)
+  commissionAmount Decimal   @db.Decimal(12, 2)
+  totalCharged     Decimal   @db.Decimal(12, 2)
+  method           PayMethod @default(CASH)
+  reference        String?
+  status           TxStatus  @default(PENDING)
+  note             String?
+  occurredAt       DateTime  @default(now())
+  customerId       String
+  platformId       String
+  processedById    String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  customer    Customer @relation(fields: [customerId], references: [id])
+  platform    Platform @relation(fields: [platformId], references: [id])
+  processedBy User     @relation("ProcessedDeposits", fields: [processedById], references: [id])
+
+  @@index([customerId])
+  @@index([platformId])
+  @@index([status])
+  @@index([occurredAt])
+  @@index([deletedAt])
+}
+
+// Customer cashes out from platform → agent pays cash minus fee.
+// netPaid = amount − commissionAmount (fee deducted from payout).
+model Withdrawal {
+  id               String    @id @default(cuid())
+  amount           Decimal   @db.Decimal(12, 2)
+  commissionRate   Decimal   @db.Decimal(5, 4)
+  commissionAmount Decimal   @db.Decimal(12, 2)
+  netPaid          Decimal   @db.Decimal(12, 2)
+  method           PayMethod @default(CASH)
+  reference        String?
+  status           TxStatus  @default(PENDING)
+  note             String?
+  occurredAt       DateTime  @default(now())
+  customerId       String
+  platformId       String
+  processedById    String
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  customer    Customer @relation(fields: [customerId], references: [id])
+  platform    Platform @relation(fields: [platformId], references: [id])
+  processedBy User     @relation("ProcessedWithdrawals", fields: [processedById], references: [id])
+
+  @@index([customerId])
+  @@index([platformId])
+  @@index([status])
+  @@index([occurredAt])
+  @@index([deletedAt])
+}
+
+// Agent's cash float — tracked separately so dashboard can flag low-float alerts
+model AgentFloat {
+  id        String   @id @default(cuid())
+  amount    Decimal  @db.Decimal(12, 2)
+  note      String?
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────
+// CONSTRUCTION MANAGEMENT
+// ─────────────────────────────────────────────────────────────
+
+model Supplier {
+  id        String    @id @default(cuid())
+  name      String
+  phone     String?
+  email     String?
+  address   String?
+  note      String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  materialOrders MaterialOrder[]
+
+  @@index([deletedAt])
+}
+
+model ConstructionProject {
+  id            String        @id @default(cuid())
+  title         String
+  description   String?
+  clientName    String
+  clientPhone   String?
+  clientAddress String?
+  budget        Decimal       @db.Decimal(14, 2)
+  amountPaid    Decimal       @db.Decimal(14, 2) @default(0)
+  startDate     DateTime?
+  endDate       DateTime?
+  status        ProjectStatus @default(PLANNING)
+  note          String?
+  createdById   String
+  managedById   String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  deletedAt     DateTime?
+
+  createdBy User  @relation("ProjectCreatedBy", fields: [createdById], references: [id])
+  managedBy User? @relation("ProjectManagedBy", fields: [managedById], references: [id])
+
+  milestones     ProjectMilestone[]
+  expenses       ProjectExpense[]
+  materialOrders MaterialOrder[]
+  invoices       ProjectInvoice[]
+  workLogs       WorkLog[]
+
+  @@index([status])
+  @@index([deletedAt])
+}
+
+model ProjectMilestone {
+  id          String          @id @default(cuid())
+  projectId   String
+  title       String
+  description String?
+  dueDate     DateTime?
+  completedAt DateTime?
+  status      MilestoneStatus @default(PENDING)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  project ConstructionProject @relation(fields: [projectId], references: [id])
+
+  @@index([projectId])
+  @@index([status])
+}
+
+model MaterialOrder {
+  id          String              @id @default(cuid())
+  projectId   String
+  supplierId  String?
+  item        String
+  quantity    Decimal             @db.Decimal(10, 3)
+  unit        String
+  unitPrice   Decimal             @db.Decimal(12, 2)
+  totalPrice  Decimal             @db.Decimal(14, 2)
+  orderedAt   DateTime            @default(now())
+  receivedAt  DateTime?
+  status      MaterialOrderStatus @default(ORDERED)
+  note        String?
+  createdById String
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  project   ConstructionProject @relation(fields: [projectId], references: [id])
+  supplier  Supplier?           @relation(fields: [supplierId], references: [id])
+  createdBy User                @relation(fields: [createdById], references: [id])
+
+  @@index([projectId])
+  @@index([status])
+}
+
+model ProjectExpense {
+  id          String          @id @default(cuid())
+  projectId   String
+  category    ExpenseCategory
+  description String
+  amount      Decimal         @db.Decimal(12, 2)
+  paidAt      DateTime        @default(now())
+  payMethod   PayMethod       @default(CASH)
+  reference   String?
+  note        String?
+  createdById String
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  project   ConstructionProject @relation(fields: [projectId], references: [id])
+  createdBy User                @relation(fields: [createdById], references: [id])
+
+  @@index([projectId])
+  @@index([category])
+  @@index([paidAt])
+}
+
+model ProjectInvoice {
+  id            String        @id @default(cuid())
+  projectId     String
+  invoiceNumber String        @unique
+  amount        Decimal       @db.Decimal(14, 2)
+  paidAmount    Decimal       @db.Decimal(14, 2) @default(0)
+  issuedAt      DateTime      @default(now())
+  dueDate       DateTime?
+  paidAt        DateTime?
+  status        InvoiceStatus @default(DRAFT)
+  note          String?
+  createdById   String
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  project   ConstructionProject @relation(fields: [projectId], references: [id])
+  createdBy User                @relation(fields: [createdById], references: [id])
+
+  @@index([projectId])
+  @@index([status])
+}
+
+model Worker {
+  id        String      @id @default(cuid())
+  name      String
+  phone     String?     @unique
+  trade     WorkerTrade @default(LABORER)
+  dailyRate Decimal     @db.Decimal(8, 2)
+  note      String?
+  isActive  Boolean     @default(true)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  deletedAt DateTime?
+
+  workLogs WorkLog[]
+
+  @@index([deletedAt])
+}
+
+// Daily attendance & pay record per worker per project
+model WorkLog {
+  id          String   @id @default(cuid())
+  projectId   String
+  workerId    String
+  date        DateTime @db.Date
+  hoursWorked Decimal  @db.Decimal(4, 1)
+  dailyRate   Decimal  @db.Decimal(8, 2)
+  totalPay    Decimal  @db.Decimal(10, 2)
+  note        String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project ConstructionProject @relation(fields: [projectId], references: [id])
+  worker  Worker              @relation(fields: [workerId], references: [id])
+
+  @@unique([projectId, workerId, date])
+  @@index([projectId])
+  @@index([workerId])
+  @@index([date])
+}
+
+// ─────────────────────────────────────────────────────────────
+// SYSTEM
+// ─────────────────────────────────────────────────────────────
+
+// Stores rate history — active rate is max(effectiveFrom) ≤ now()
+model CommissionSetting {
+  id            String   @id @default(cuid())
+  type          String   // "DEPOSIT" | "WITHDRAWAL"
+  rate          Decimal  @db.Decimal(5, 4)
+  effectiveFrom DateTime @default(now())
+  note          String?
+  createdById   String
+  createdAt     DateTime @default(now())
+
+  createdBy User @relation(fields: [createdById], references: [id])
+
+  @@index([type, effectiveFrom])
+}
+
+// Simple key-value config store (large-transaction threshold, float warning, etc.)
+model SystemSetting {
+  key         String   @id
+  value       String
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+
+  updatedBy User? @relation(fields: [updatedById], references: [id])
+}
+
+// Every sensitive action is appended here — never updated or deleted
+model AuditLog {
+  id        String   @id @default(cuid())
+  action    String   // e.g. DEPOSIT_CREATED, LOGIN, PROJECT_DELETED
+  entity    String?  // e.g. "Deposit", "ConstructionProject"
+  entityId  String?
+  metadata  Json?
+  ipAddress String?
+  userId    String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([action])
+  @@index([entityId])
+  @@index([createdAt])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  userId    String?          // null = broadcast to all admins
+  createdAt DateTime         @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId, isRead])
+  @@index([createdAt])
+}
